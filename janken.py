@@ -5,9 +5,12 @@ import threading
 import time
 import urllib.request
 import wave
+
 import cv2
 import mediapipe as mp
+import numpy as np
 import pyaudio
+from PIL import Image, ImageDraw, ImageFont
 from mediapipe.tasks.python import BaseOptions, vision
 
 # 音声フォルダは、このスクリプトと同じ場所の "audio" を使う
@@ -24,6 +27,54 @@ WINDOW_NAME = "Janken (q: quit)"
 MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hand_landmarker.task")
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
              "hand_landmarker/float16/latest/hand_landmarker.task")
+
+
+# 日本語を表示するためのフォント（上から順に探す）
+FONT_PATHS = [
+    "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",  # Mac
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",       # Mac（予備）
+    "C:/Windows/Fonts/meiryo.ttc",                      # Windows
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",  # Linux
+]
+
+
+def draw_hands(frame, user_hand, pc_hand):
+    """画面の上部に、自分とPCが出した手を表示する"""
+    height, width = frame.shape[:2]
+    cv2.rectangle(frame, (0, 0), (width, height // 5), (0, 0, 0), -1)
+
+    text = f"あなた：{user_hand}. PC：{pc_hand}"
+    font_path = next((p for p in FONT_PATHS if os.path.exists(p)), None)
+    if font_path is None:
+        # 日本語フォントがない場合は英語で表示する
+        names = {"グー": "ROCK", "チョキ": "SCISSORS", "パー": "PAPER"}
+        cv2.putText(frame, f"YOU: {names[user_hand]}  PC: {names[pc_hand]}",
+                    (10, height // 8), cv2.FONT_HERSHEY_SIMPLEX, width / 800,
+                    (255, 255, 255), 2, cv2.LINE_AA)
+        return frame
+
+    # OpenCVは日本語を書けないので、Pillowで描いてから戻す
+    image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    font = ImageFont.truetype(font_path, width // 18)
+    ImageDraw.Draw(image).text((width // 2, height // 10), text, font=font,
+                               fill=(255, 255, 255), anchor="mm")
+    return cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+
+
+def show_hands(cap, user_hand, pc_hand, duration=2.0):
+    """勝敗の前に、お互いの手を一定時間表示する"""
+    start_time = time.time()
+
+    while time.time() - start_time < duration:
+        ret, frame = cap.read()
+        if not ret:
+            time.sleep(0.01)
+            continue
+
+        frame = draw_hands(cv2.flip(frame, 1), user_hand, pc_hand)
+        cv2.imshow(WINDOW_NAME, frame)
+        if cv2.waitKey(30) & 0xFF == ord("q"):
+            break
 
 
 def create_detector():
@@ -147,7 +198,7 @@ def read_user_hand(cap, detector):
     return None, False
 
 
-def show_win_effect(cap, duration=3.0):
+def show_win_effect(cap, user_hand, pc_hand, duration=3.0):
     """勝利の演出：紙吹雪と点滅する文字を表示しながら、勝利の音を鳴らす"""
     # 音を鳴らしている間も映像が止まらないように、別のスレッドで再生する
     sound = threading.Thread(target=play_wav, args=("win.wav",))
@@ -188,6 +239,58 @@ def show_win_effect(cap, duration=3.0):
         cv2.putText(frame, text, position, font, scale, (0, 0, 0), 12, cv2.LINE_AA)
         cv2.putText(frame, text, position, font, scale, color, 4, cv2.LINE_AA)
 
+        frame = draw_hands(frame, user_hand, pc_hand)
+        cv2.imshow(WINDOW_NAME, frame)
+        if cv2.waitKey(30) & 0xFF == ord("q"):
+            break
+
+    sound.join()
+
+
+def show_lose_effect(cap, user_hand, pc_hand, duration=3.0):
+    """敗北の演出：画面が暗くなって雨が降り、文字が震える"""
+    sound = threading.Thread(target=play_wav, args=("lose.wav",))
+    sound.start()
+
+    drops = []
+    start_time = time.time()
+
+    while time.time() - start_time < duration:
+        ret, frame = cap.read()
+        if not ret:
+            time.sleep(0.01)
+            continue
+
+        frame = cv2.flip(frame, 1)
+        height, width = frame.shape[:2]
+
+        # 白黒にして、1秒かけてだんだん暗くする
+        progress = min(time.time() - start_time, 1.0)
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        frame = cv2.convertScaleAbs(frame, alpha=1.0 - 0.6 * progress)
+
+        # 雨粒を上から追加する [x, y, 落ちる速さ]
+        for _ in range(10):
+            drops.append([random.randrange(width), 0, random.randint(18, 30)])
+
+        for drop in drops:
+            drop[1] += drop[2]
+            x, y = drop[0], drop[1]
+            cv2.line(frame, (x, y), (x - 3, y + 18), (255, 160, 90), 2, cv2.LINE_AA)
+        drops = [d for d in drops if d[1] < height]
+
+        # 文字を少しずつ揺らして表示する
+        text = "YOU LOSE..."
+        font = cv2.FONT_HERSHEY_TRIPLEX
+        scale = width / 320
+        (text_width, text_height), _ = cv2.getTextSize(text, font, scale, 4)
+        x = (width - text_width) // 2 + random.randint(-4, 4)
+        y = (height + text_height) // 2 + random.randint(-4, 4)
+        cv2.putText(frame, text, (x, y), font, scale, (0, 0, 0), 12, cv2.LINE_AA)
+        cv2.putText(frame, text, (x, y), font, scale, (255, 120, 40), 4, cv2.LINE_AA)
+
+        frame = draw_hands(frame, user_hand, pc_hand)
         cv2.imshow(WINDOW_NAME, frame)
         if cv2.waitKey(30) & 0xFF == ord("q"):
             break
@@ -229,19 +332,19 @@ def main():
 
                 pc_hand = random.choice(HANDS_LIST)
                 print(f"\nあなた: 【 {user_hand} 】  VS  PC: 【 {pc_hand} 】")
+                show_hands(cap, user_hand, pc_hand)
 
                 if user_hand == pc_hand:
                     print("→ あいこです！もう一度！")
                     is_aiko = True
-                    time.sleep(1)
                     continue
 
                 if (user_hand, pc_hand) in WIN_CONDITIONS:
                     print("\nあなたの勝ちです！おめでとうございます！")
-                    show_win_effect(cap)
+                    show_win_effect(cap, user_hand, pc_hand)
                 else:
                     print("\nあなたの負けです！残念！")
-                    play_wav("lose.wav")
+                    show_lose_effect(cap, user_hand, pc_hand)
                 break
     finally:
         cap.release()
