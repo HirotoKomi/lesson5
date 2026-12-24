@@ -1,10 +1,10 @@
 import math
 import os
 import random
+import threading
 import time
 import urllib.request
 import wave
-
 import cv2
 import mediapipe as mp
 import pyaudio
@@ -147,6 +147,54 @@ def read_user_hand(cap, detector):
     return None, False
 
 
+def show_win_effect(cap, duration=3.0):
+    """勝利の演出：紙吹雪と点滅する文字を表示しながら、勝利の音を鳴らす"""
+    # 音を鳴らしている間も映像が止まらないように、別のスレッドで再生する
+    sound = threading.Thread(target=play_wav, args=("win.wav",))
+    sound.start()
+
+    confetti = []
+    start_time = time.time()
+
+    while time.time() - start_time < duration:
+        ret, frame = cap.read()
+        if not ret:
+            time.sleep(0.01)
+            continue
+
+        frame = cv2.flip(frame, 1)
+        height, width = frame.shape[:2]
+
+        # 紙吹雪を上から追加する [x, y, 横の速さ, 落ちる速さ, 色]
+        for _ in range(8):
+            color = tuple(random.randint(50, 255) for _ in range(3))
+            confetti.append([random.randrange(width), 0,
+                             random.randint(-3, 3), random.randint(8, 18), color])
+
+        for piece in confetti:
+            piece[0] += piece[2]
+            piece[1] += piece[3]
+            x, y = piece[0], piece[1]
+            cv2.rectangle(frame, (x, y), (x + 8, y + 14), piece[4], -1)
+        confetti = [c for c in confetti if c[1] < height]
+
+        # 文字を画面の中央に置き、色を交互に切り替える
+        text = "YOU WIN!"
+        font = cv2.FONT_HERSHEY_TRIPLEX
+        scale = width / 250
+        (text_width, text_height), _ = cv2.getTextSize(text, font, scale, 4)
+        position = ((width - text_width) // 2, (height + text_height) // 2)
+        color = (0, 255, 255) if int(time.time() * 6) % 2 == 0 else (0, 80, 255)
+        cv2.putText(frame, text, position, font, scale, (0, 0, 0), 12, cv2.LINE_AA)
+        cv2.putText(frame, text, position, font, scale, color, 4, cv2.LINE_AA)
+
+        cv2.imshow(WINDOW_NAME, frame)
+        if cv2.waitKey(30) & 0xFF == ord("q"):
+            break
+
+    sound.join()
+
+
 def main():
     cap = cv2.VideoCapture(0)
     if not cap.isOpened():
@@ -175,6 +223,7 @@ def main():
                     break
                 if not user_hand:
                     print("手の認識に失敗しました。もう一度カメラに手をかざしてください。")
+                    play_wav("again.wav")
                     time.sleep(1)
                     continue
 
@@ -189,7 +238,7 @@ def main():
 
                 if (user_hand, pc_hand) in WIN_CONDITIONS:
                     print("\nあなたの勝ちです！おめでとうございます！")
-                    play_wav("win.wav")
+                    show_win_effect(cap)
                 else:
                     print("\nあなたの負けです！残念！")
                     play_wav("lose.wav")
