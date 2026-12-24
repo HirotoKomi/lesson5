@@ -22,6 +22,8 @@ WIN_CONDITIONS = [("グー", "チョキ"), ("チョキ", "パー"), ("パー", "
 TIME_LIMIT = 3.0    # 手を認識する制限時間（秒）
 STABLE_FRAMES = 5   # 同じ手がこのフレーム数続いたら確定する
 WINDOW_NAME = "Janken (q: quit)"
+BGM_FILE = "bgm_delay.wav"
+BGM_VOLUME = 0.7   
 
 # 手の認識モデル（初回起動時に自動でダウンロードする）
 MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hand_landmarker.task")
@@ -118,6 +120,52 @@ def play_wav(filename):
             stream.close()
         finally:
             p.terminate()
+
+
+def start_bgm():
+    """
+    BGMを繰り返し再生する（ゲームと同時に裏で鳴り続ける）
+    戻り値: BGMを止めるための関数
+    """
+    filepath = os.path.join(AUDIO_DIR, BGM_FILE)
+    if not os.path.exists(filepath):
+        print(f"音声ファイルが見つかりません: {filepath}")
+        return lambda: None
+
+    wf = wave.open(filepath, "rb")
+    width = wf.getsampwidth()
+    frame_size = width * wf.getnchannels()
+
+    def callback(in_data, frame_count, time_info, status):
+        size = frame_count * frame_size
+        data = wf.readframes(frame_count)
+        # 曲の終わりまで来たら、最初に戻って続きを読む
+        while len(data) < size:
+            wf.rewind()
+            more = wf.readframes((size - len(data)) // frame_size)
+            if not more:
+                break
+            data += more
+        # 掛け声が聞こえるように音量を下げる（16bitの音声のみ）
+        if width == 2:
+            samples = np.frombuffer(data, dtype=np.int16)
+            data = (samples * BGM_VOLUME).astype(np.int16).tobytes()
+        return data, pyaudio.paContinue
+
+    p = pyaudio.PyAudio()
+    stream = p.open(format=p.get_format_from_width(width),
+                    channels=wf.getnchannels(),
+                    rate=wf.getframerate(),
+                    output=True,
+                    stream_callback=callback)
+
+    def stop():
+        stream.stop_stream()
+        stream.close()
+        p.terminate()
+        wf.close()
+
+    return stop
 
 
 def detect_gesture(landmarks):
@@ -310,6 +358,7 @@ def main():
     print("=" * 40)
 
     is_aiko = False
+    stop_bgm = start_bgm()
 
     try:
         with create_detector() as detector:
@@ -347,6 +396,7 @@ def main():
                     show_lose_effect(cap, user_hand, pc_hand)
                 break
     finally:
+        stop_bgm()
         cap.release()
         cv2.destroyAllWindows()
         print("=" * 40)
